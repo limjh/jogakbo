@@ -125,10 +125,13 @@ const uniq = L => L.filter((v, i) => L.indexOf(v) === i);
 
 function Room(o) {
   Object.assign(this, { id: o.id, nm: o.nm, code: o.code, now: o.now, solo: !!o.solo, send0: o.send || (() => {}), on: o.on || (() => {}) });
-  Object.assign(this, { S: null, game: null, st: 'idle', seen: {}, gone: {}, ack: {}, asks: {}, no: {}, pend: null, nonce: o.now(), last: o.now(), t0: o.now(), hs: o.now(), bt: 0, sn: 0, hold: 0, find: 0, fh: 0, fw: 8000 });
+  Object.assign(this, { S: null, game: null, st: 'idle', seen: {}, hd: {}, gone: {}, ack: {}, asks: {}, no: {}, pend: null, nonce: o.now(), last: o.now(), t0: o.now(), hs: o.now(), bt: 0, sn: 0, hold: 0, find: 0, fh: 0, fw: 8000 });
 }
 const P = Room.prototype;
-P.msg = function (t, d) { this.send0(Object.assign({ t, i: this.id }, d)); };
+/* b = 이 모임이 시작된 때. 같은 방 번호를 다음에 또 쓰므로(우리 방) 어느 모임의 말인지 늘 붙인다 */
+P.msg = function (t, d) { this.send0(Object.assign({ t, i: this.id, b: this.S ? this.S.b || 0 : 0 }, d)); };
+/* 이 모임에서 지금 살아 있는 사람 수. 아직 찾는 중이면 0: 저장해 둔 옛 판은 살아 있는 모임에 양보한다 */
+P.count = function () { const T = this, w = T.now(); return !T.S || T.st !== 'in' ? 0 : T.people().filter(i => i === T.id || T.hd[i] !== undefined && w - T.hd[i] < LOST).length; };
 P.host = function () { return !!this.S && this.S.h === this.id; };
 P.mine = function (id) { const L = []; if (this.S) this.S.seats.forEach((s, i) => { if (s.k === 'hum' && s.id === (id || this.id)) L.push(i); }); return L; };
 P.seat = function (id) { const L = this.mine(id); return L.length ? L[0] : -1; };
@@ -138,7 +141,7 @@ P.who = q => q.k === 'hum' ? q.id + (q.x ? ':' + q.nm : '') : '';
 /* ===== 만들기와 들어가기 ===== */
 P.create = function (opt, ok) {
   const O = {}; Object.keys(OPT).forEach(k => { O[k] = opt[k] === undefined ? OPT[k] : opt[k]; });
-  this.S = { pv: PV, v: 1, n: 0, h: this.id, ph: 'lobby', seats: [{ k: 'hum', id: this.id, nm: this.nm, lv: 1, aw: 0, x: 0 }, cpu(O.lv), cpu(O.lv), cpu(O.lv)], keep: null, opt: O, first: 0, log: [], seed: opt.seed | 0, g: 0, win: {}, ok: uniq((ok || []).concat(this.id)), ban: [] };
+  this.S = { pv: PV, b: this.now(), v: 1, n: 0, h: this.id, ph: 'lobby', seats: [{ k: 'hum', id: this.id, nm: this.nm, lv: 1, aw: 0, x: 0 }, cpu(O.lv), cpu(O.lv), cpu(O.lv)], keep: null, opt: O, first: 0, log: [], seed: opt.seed | 0, g: 0, win: {}, ok: uniq((ok || []).concat(this.id)), ban: [] };
   this.st = 'in'; this.sync();
 };
 P.hi = function () { this.fh = this.now(); this.msg('hi', { nm: this.nm, v: this.S ? this.S.v : 0, n: this.S ? this.S.n : 0 }); };
@@ -154,12 +157,13 @@ P.rebuild = function () {
 P.sync = function () { this.S.n++; this.rebuild(); this.cast(); this.on('state'); };
 P.lim = function () { return this.S && this.S.opt.t ? this.S.opt.t * 1000 : 0; };
 P.remain = function () { const L = this.lim(); return L && this.S.ph === 'play' ? Math.max(0, L - (this.now() - this.t0)) : null; };
-P.cast = function () { if (!this.host()) return; this.sn = this.now(); this.msg('s', { S: this.S, l: this.lim() ? Math.max(0, this.lim() - (this.now() - this.t0)) : 0, k: this.ack }); };
+P.cast = function () { if (!this.host()) return; this.sn = this.now(); this.msg('s', { S: this.S, c: this.count(), l: this.lim() ? Math.max(0, this.lim() - (this.now() - this.t0)) : 0, k: this.ack }); };
 /* 둘 중 어느 쪽이 맞는 상태인가. 방장이 둘이면 더 많이 둔 쪽, 같으면 이름표가 앞선 쪽 */
 P.newer = function (a) { const b = this.S; if (!b) return true; if (a.v !== b.v) return a.v > b.v; if (a.h !== b.h) { if (a.log.length !== b.log.length) return a.log.length > b.log.length; const pa = uniq(a.seats.map(q => q.id)).length, pb = uniq(b.seats.map(q => q.id)).length; return pa !== pb ? pa > pb : a.h < b.h; } return a.n > b.n; };
 
 P.recv = function (m) {
-  if (!m || m.i === this.id) return; const T = this, S = T.S, w = T.now(); T.seen[m.i] = w; if (m.t !== 'x') delete T.gone[m.i]; if (S && S.h === m.i) T.hs = w;
+  if (!m || m.i === this.id) return; const T = this, S = T.S, w = T.now(), b = S ? S.b || 0 : 0, far = !!S && !!m.b && m.b !== b && m.t !== 'hi';
+  if (!far) { T.seen[m.i] = T.hd[m.i] = w; if (m.t !== 'x') delete T.gone[m.i]; if (S && S.h === m.i) /* 방장이 판을 잃고 처음부터 다시 들어오려 한다: 바로 다음 사람이 이어받는다 */ T.hs = m.t === 'hi' && m.b !== undefined && m.b !== b ? -1e9 : w; } else if (m.t === 'a' || m.t === 'e' || m.t === 'x' || m.t === 'n') return;
   const f = { s: 'onS', hi: 'onHi', b: 'onB', a: 'onA' }[m.t]; if (f) { T[f](m, w); return; }
   if (m.t === 'e') { const s = T.mine(m.i); if (s.length) T.on('emote', { s: s.includes(m.s) ? m.s : s[0], e: m.e }); }
   else if (m.t === 'no' && m.to === T.id && (T.st === 'find' || T.st === 'wait')) { T.st = m.why; T.on('state'); }
@@ -169,21 +173,26 @@ P.recv = function (m) {
 };
 P.onS = function (m, w) {
   const T = this, S = T.S; if (!m.S || m.S.pv !== PV) return; const done = () => { if (T.pend && (m.k[T.id] || 0) >= T.pend.k) T.pend = null; };
+  /* 같은 번호의 다른 모임과 마주쳤다: 산 사람이 많은 쪽, 같으면 나중에 시작한 쪽으로 모인다 */
+  if (S && (m.S.b || 0) !== (S.b || 0)) {
+    const a = T.count(), c = m.c === undefined ? 1 : m.c; if (a > c || a === c && (S.b || 0) > (m.S.b || 0)) { if (T.st === 'in' && T.host() && w >= T.hold && w - T.sn > 700) T.cast(); return; }
+    T.S = null; T.game = null; T.gk = ''; T.pend = null; T.ack = {}; T.gone = {}; T.hold = 0; if (Object.keys(T.asks).length) { T.asks = {}; T.on('ask'); } T.seen[m.i] = T.hd[m.i] = w; if (!m.S.seats.some(q => q.id === T.id)) { T.st = 'find'; T.find = w; T.hi(); T.on('state'); return; } T.onS(m, w); return;
+  }
   if (!T.newer(m.S)) { if (T.pend && S.h === m.i) done(); if (T.st === 'find' && T.seat() >= 0) { T.st = 'in'; T.hold = 0; T.on('state'); } if (T.host() && (m.S.h !== S.h || w - T.sn > 700)) T.cast(); return; }
   /* 허락을 기다리는 사람은 남의 판을 받지 않는다 */ if (!S && !m.S.seats.some(q => q.id === T.id)) return;
   const L = S ? S.log.length : -1, g0 = S ? S.g : -1; T.S = m.S; T.hs = w; T.rebuild(); if (T.lim()) T.t0 = w - (T.lim() - m.l); else if (T.S.log.length !== L || T.S.g !== g0) T.t0 = w; done();
-  if (T.seat() >= 0) { T.st = 'in'; T.hold = 0; } else if (T.st === 'in') { if (T.S.ban.includes(T.id)) T.st = 'out'; else { /* 같은 번호로 둘이 동시에 방을 연 경우: 진 쪽이 다시 들어간다 */ T.S = null; T.game = null; T.st = 'find'; T.find = w; T.hi(); return; } }
+  if (T.seat() >= 0) { T.st = 'in'; T.hold = 0; } else if (T.st === 'in') { if (T.S.ban.includes(T.id)) T.st = 'out'; else { /* 같은 번호로 둘이 동시에 방을 연 경우: 진 쪽이 다시 들어간다 */ T.S = null; T.game = null; T.st = 'find'; T.find = w; T.hi(); T.on('state'); return; } }
   T.on('state');
 };
 P.onHi = function (m, w) {
-  const T = this, S = T.S; if (!S) return; if (!T.host() || w < T.hold) { if (T.st === 'in' && w - T.hs > GAP) T.msg('wt', { to: m.i }); return; } if (m.v > S.v) { T.hi(); return; }
+  const T = this, S = T.S; if (!S) return; if (!T.host() || w < T.hold) { if (T.st === 'in' && w - T.hs > GAP) T.msg('wt', { to: m.i }); return; } if (m.v > S.v && (m.b === undefined || m.b === (S.b || 0))) { T.hi(); return; }
   const L = T.mine(m.i); if (L.length) { let ch = 0; L.forEach(i => { const q = S.seats[i]; if (q.aw) { q.aw = 0; ch = 1; } if (!q.x && q.nm !== m.nm) { q.nm = m.nm; ch = 1; } }); if (ch) T.sync(); else T.cast(); return; }
   if (S.ban.includes(m.i)) { T.msg('no', { to: m.i, why: 'ban' }); return; } if (T.no[m.i] && w - T.no[m.i] < 20000) { T.msg('no', { to: m.i, why: 'deny' }); return; }
   if (!S.seats.some(q => q.k === 'cpu')) { T.msg('no', { to: m.i, why: 'full' }); return; } if (!S.opt.ask || S.ok.includes(m.i)) { T.admit(m.i, m.nm); return; }
   T.msg('wa', { to: m.i }); const old = T.asks[m.i]; T.asks[m.i] = { nm: String(m.nm).slice(0, 6), at: w }; if (!old) T.on('ask', { nm: m.nm, fresh: 1 });
 };
 P.onB = function (m, w) {
-  const T = this, S = T.S; if (!S) return; const old = m.v < S.v || m.v === S.v && (m.h !== S.h || m.n < S.n), ask = () => { if (w - (T.ah || 0) > 700) { T.ah = w; T.hi(); } };
+  const T = this, S = T.S; if (!S) return; if (m.b !== undefined && m.b !== (S.b || 0)) { if (T.st === 'in' && T.host() && w >= T.hold && w - T.sn > 1500) T.cast(); return; } const old = m.v < S.v || m.v === S.v && (m.h !== S.h || m.n < S.n), ask = () => { if (w - (T.ah || 0) > 700) { T.ah = w; T.hi(); } };
   if (T.host() && w >= T.hold) { if (m.v > S.v) T.hi(); else if (old && (T.mine(m.i).length || m.h === m.i) && w - T.sn > 700) T.cast(); } else if (T.st === 'in' && (m.v > S.v || m.i === S.h && m.n > S.n)) ask();
 };
 P.onA = function (m, w) { const T = this; if (!T.host() || w < T.hold) return; if ((T.ack[m.i] || 0) >= m.k) { if (w - T.sn > 400) T.cast(); return; } T.ack[m.i] = m.k; if (!T.apply(m.i, m.a)) T.cast(); };
@@ -227,7 +236,7 @@ P.live = function (id) { return id === this.id || !this.gone[id] && this.now() -
 P.away = function (q) { const s = this.seen[q.id]; return Math.max(0, Math.ceil((this.S.opt.aw * 1000 - (this.now() - (s === undefined ? this.t0 : s))) / 1000)); };
 P.tick = function () {
   const T = this, w = T.now(), gap = w - T.last; T.last = w; if (T.solo) { if (T.S) T.judge(w); return; }
-  if (gap > GAP && T.S && T.st === 'in') { /* 기기가 잠들었다 깼다: 그사이 방장이 바뀌었을 수 있으니 먼저 물어본다 */ T.hold = w + 2600; T.hs = w; T.people().forEach(i => { T.seen[i] = w; }); T.hi(); }
+  if (gap > GAP && T.S && T.st === 'in') { /* 기기가 잠들었다 깼다: 그사이 방장이 바뀌었을 수 있으니 먼저 물어본다 */ T.hold = w + 2600; T.hs = w; T.hd = {}; T.people().forEach(i => { T.seen[i] = w; }); T.hi(); }
   if (T.st === 'wait') { if (w - T.fh > 2500) T.hi(); if (w - T.aw > 14000) { T.st = 'find'; T.find = w; T.on('state'); } return; }
   if (T.st === 'find') { if (w - T.fh > 1300) T.hi(); if (w - T.find > (T.S ? 9000 : T.fw)) { if (T.S && T.seat() >= 0) { T.st = 'in'; T.take(); } else { T.st = 'none'; T.on('state'); } } return; }
   if (!T.S || T.st !== 'in') return;
@@ -549,7 +558,7 @@ const SZ = [[20, '보통 판'], [14, '작은 판']], LVS = J.LV.map((n, i) => [i
 
 /* ===== 방과 줄 ===== */
 const stop = () => { if (net) net.close(); net = null; J.room = null; X.tut = null; }, boot = (code, one) => { stop(); J.room = new G.ROOM({ id: me.id, nm: me.nm || '나', code, solo: one, now: () => Date.now(), send: m => { if (net) net.send(m); }, on: ev }); if (!one) net = new G.NET({ code, onmsg: m => { if (J.room) J.room.recv(m); }, onlink: () => { linkT = 0; } }); fav = null; };
-const busy = (w, n) => wire(dlg('<h2 class="t">' + w + '</h2><p class="note">' + (n || '잠시만 기다려 주세요.') + '</p><div class="row"><button class="b" data-x="1">그만두기</button></div>'), null, () => { if (J.room && !J.room.solo) J.room.leave(); const n2 = net; net = null; J.room = null; if (n2) setTimeout(() => n2.close(), 700); if (J.scr !== 'home') home(); });
+const busy = (w, n) => wire(dlg('<h2 class="t">' + w + '</h2><p class="note">' + (n || '잠시만 기다려 주세요.') + '</p><div class="row"><button class="b" data-x="1">그만두기</button></div>', 'bz'), null, () => { if (J.room && !J.room.solo) J.room.leave(); const n2 = net; net = null; J.room = null; if (n2) setTimeout(() => n2.close(), 700); if (J.scr !== 'home') home(); });
 const opts = () => ({ t: set.t, lv: set.lv, aw: set.aw, md: set.md, sz: set.sz, ask: set.ask, seed: Date.now() % 99991 }), online = f => { const r = J.room, t0 = Date.now(), go = () => { if (J.room !== r) return; if (net.count() || Date.now() - t0 > 9000) { if (!net.count()) { stop(); shut(); fail('인터넷에 연결하지 못했어요. 와이파이를 확인하고 다시 해 주세요.'); return; } f(r); } else setTimeout(go, 100); }; go(); };
 const makeRoom = () => { boot(String(100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000)); busy('방을 만드는 중이에요'); online(r => { shut(); r.create(opts()); }); }, joinRoom = (code, saved) => { boot(code); busy(saved ? '하던 판을 찾는 중이에요' : fmt(code) + ' 방을 찾는 중이에요'); J.room.join(saved); };
 /* 우리 방: 누가 먼저 열었으면 들어가고, 아무도 없으면 같은 번호로 연다 */ const openFav = f => { boot(f.code); fav = f; busy('우리 방을 여는 중이에요', '먼저 온 사람이 있는지 보고 있어요.'); J.room.fw = 2900; online(r => { r.join(); }); };
@@ -559,7 +568,7 @@ const quit = () => { const r = J.room, n = net; if (r && !r.solo) r.leave(); net
 function ev(e, d) {
   const r = J.room; if (!r) return; if (e === 'emote') { M.bubble(d.s, d.e); SND.play('say'); return; } if (e === 'ask') { if (d) SND.play('join'); asks(); return; } if (e === 'enter') { toast(J.josa(d.nm, '이', '가') + ' 들어왔어요'); SND.play('join'); return; } if (e === 'left') { toast(J.josa(d.nm, '이', '가') + ' 나갔어요. 컴퓨터가 이어서 해요'); return; } if (e === 'late') { toast('시간이 다 돼서 컴퓨터가 놓았어요'); return; } if (e === 'host') { toast('이제 내가 방장이에요'); return; } if (e !== 'state') return;
   if (r.st === 'none') { if (fav) { const f = fav; fav = null; shut(); r.S = null; r.create(Object.assign({}, f.opt, { seed: Date.now() % 99991 }), f.ok); return; } bye(fmt(r.code) + ' 방이 없어요. 번호를 다시 확인해 주세요.'); return; } if (r.st === 'wait') { busy('방장이 문을 열어 주기를 기다려요', '방장 화면에 "' + esc(me.nm) + '" 이름이 떴어요.'); return; }
-  const W = { full: '그 방에는 벌써 네 명이 있어요.', deny: '방장이 지금은 들어올 수 없다고 했어요.', ban: '이 방에는 다시 들어갈 수 없어요.', out: '방장이 자리를 비워 달라고 했어요.' }[r.st]; if (W) { bye(W, r.st === 'full' || r.st === 'deny' ? '' : r.code); return; } if (r.st !== 'in') return; if (J.scr !== 'game' && J.scr !== 'lobby') shut(); save(); if (r.S.ph === 'lobby') lobby(); else M.show(); asks();
+  const W = { full: '그 방에는 벌써 네 명이 있어요.', deny: '방장이 지금은 들어올 수 없다고 했어요.', ban: '이 방에는 다시 들어갈 수 없어요.', out: '방장이 자리를 비워 달라고 했어요.' }[r.st]; if (W) { bye(W, r.st === 'full' || r.st === 'deny' ? '' : r.code); return; } if (r.st === 'find') { /* 다른 모임으로 옮겨 가는 중 */ if (J.scr !== 'home') busy('친구들이 있는 곳으로 가는 중이에요'); return; } if (r.st !== 'in') return; if (J.scr !== 'game' && J.scr !== 'lobby' || $('.veil .bz')) shut(); save(); if (r.S.ph === 'lobby') lobby(); else M.show(); asks();
 }
 /* 들어오고 싶어 하는 사람: 방장 화면 위에 작게 */ function asks() { $$('.ask').forEach(e => e.remove()); const r = J.room; if (!r || !r.host()) return; const k = Object.keys(r.asks)[0]; if (!k) return; const e = document.createElement('div'); e.className = 'ask'; e.innerHTML = '<span><b>' + esc(J.josa(r.asks[k].nm, '이', '가')) + '</b> 들어오고 싶어 해요</span><button class="b s" data-n="1">안 돼요</button><button class="b s go" data-y="1">들어와요</button>'; document.body.appendChild(e); $('[data-y]', e).onclick = () => r.act({ t: 'yes', id: k }); $('[data-n]', e).onclick = () => r.act({ t: 'deny', id: k }); }
 
